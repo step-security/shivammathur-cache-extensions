@@ -17,6 +17,14 @@ const exec = jest.fn() as jest.MockedFunction<
 const info = jest.fn() as jest.MockedFunction<(message: string) => void>;
 const setFailed = jest.fn() as jest.MockedFunction<(message: string) => void>;
 const warning = jest.fn() as jest.MockedFunction<(message: string) => void>;
+const coreError = jest.fn() as jest.MockedFunction<(message: string) => void>;
+const axiosPost = jest.fn() as jest.MockedFunction<
+  (
+    url: string,
+    body?: Record<string, string>,
+    config?: {timeout?: number}
+  ) => Promise<unknown>
+>;
 const getInput = jest.fn() as jest.MockedFunction<
   (name: string, required?: boolean) => Promise<string>
 >;
@@ -46,9 +54,16 @@ jest.unstable_mockModule('@actions/exec', () => ({
 }));
 
 jest.unstable_mockModule('@actions/core', () => ({
+  error: coreError,
   info,
   setFailed,
   warning
+}));
+
+jest.unstable_mockModule('axios', () => ({
+  default: {post: axiosPost},
+  isAxiosError: (error: unknown): boolean =>
+    (error as {isAxiosError?: boolean} | undefined)?.isAxiosError === true
 }));
 
 jest.unstable_mockModule('@actions/cache', () => ({
@@ -72,6 +87,7 @@ type TestDirs = {
   root: string;
   runnerTemp: string;
   toolCache: string;
+  cacheDir: string;
 };
 
 function createTestDirs(): TestDirs {
@@ -82,7 +98,9 @@ function createTestDirs(): TestDirs {
   mkdirSync(runnerTemp, {recursive: true});
   mkdirSync(toolCache, {recursive: true});
 
-  return {root, runnerTemp, toolCache};
+  const cacheDir = join(toolCache, 'deps', 'x86_64-20230831');
+  writeFileSync(join(runnerTemp, 'deps-dir'), cacheDir);
+  return {root, runnerTemp, toolCache, cacheDir};
 }
 
 function removeTestDirs(dirs: TestDirs): void {
@@ -117,13 +135,30 @@ function toFileHref(path: string): string {
   return pathToFileURL(path).href;
 }
 
+const SUBSCRIPTION_ENV_KEYS = [
+  'GITHUB_EVENT_PATH',
+  'GITHUB_SERVER_URL',
+  'GITHUB_REPOSITORY',
+  'GITHUB_ACTION_REPOSITORY'
+];
+
 describe('cache.ts', () => {
   let dirs: TestDirs;
   let environment: Record<string, string>;
+  let savedSubscriptionEnv: Record<string, string | undefined>;
 
   beforeEach(() => {
     jest.clearAllMocks();
     dirs = createTestDirs();
+
+    // The subscription check reads these, so keep the tests independent of
+    // the environment they run in (CI sets GITHUB_EVENT_PATH for a public repo).
+    savedSubscriptionEnv = {};
+    for (const key of SUBSCRIPTION_ENV_KEYS) {
+      savedSubscriptionEnv[key] = process.env[key];
+      delete process.env[key];
+    }
+    axiosPost.mockResolvedValue({});
 
     exec.mockResolvedValue(0);
     restoreCache.mockResolvedValue(undefined);
@@ -139,6 +174,14 @@ describe('cache.ts', () => {
 
   afterEach(() => {
     removeTestDirs(dirs);
+    jest.restoreAllMocks();
+    for (const key of SUBSCRIPTION_ENV_KEYS) {
+      if (savedSubscriptionEnv[key] === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = savedSubscriptionEnv[key];
+      }
+    }
   });
 
   it('runs the data script without dependency caching for skipped PHP versions', async () => {
@@ -199,7 +242,7 @@ describe('cache.ts', () => {
     await cache.handleDependencies('xdebug', '8.3', 'linux');
 
     expect(restoreCache).toHaveBeenCalledWith(
-      [join(dirs.toolCache, 'deps')],
+      [dirs.cacheDir],
       'cache-v2-deps',
       ['cache-v2-deps']
     );
@@ -240,19 +283,19 @@ describe('cache.ts', () => {
 
   it('saves the dependency cache when the directory exists and no cache is restored', async () => {
     writeKeyOutput(dirs.runnerTemp, 'cache-v4');
-    mkdirSync(join(dirs.toolCache, 'deps'), {recursive: true});
+    mkdirSync(dirs.cacheDir, {recursive: true});
 
     await cache.handleDependencies('xdebug', '8.3', 'linux');
 
     expect(saveCache).toHaveBeenCalledWith(
-      [join(dirs.toolCache, 'deps')],
+      [dirs.cacheDir],
       'cache-v4-deps'
     );
   });
 
   it('falls back to a secondary cache key when the first save fails', async () => {
     writeKeyOutput(dirs.runnerTemp, 'cache-v5');
-    mkdirSync(join(dirs.toolCache, 'deps'), {recursive: true});
+    mkdirSync(dirs.cacheDir, {recursive: true});
     saveCache
       .mockRejectedValueOnce(new Error('primary save failed'))
       .mockResolvedValueOnce(1);
@@ -261,12 +304,12 @@ describe('cache.ts', () => {
 
     expect(saveCache).toHaveBeenNthCalledWith(
       1,
-      [join(dirs.toolCache, 'deps')],
+      [dirs.cacheDir],
       'cache-v5-deps'
     );
     expect(saveCache).toHaveBeenNthCalledWith(
       2,
-      [join(dirs.toolCache, 'deps')],
+      [dirs.cacheDir],
       'cache-v5-deps-take-2'
     );
   });
@@ -376,5 +419,150 @@ describe('cache.ts', () => {
     expect(
       cache.isMainModule(symlinkActionPath, toFileHref(realActionPath))
     ).toBe(true);
+  });
+
+  describe('subscription check', () => {
+    function writeEvent(isPrivate: boolean | undefined): string {
+      const eventPath = join(dirs.root, 'event.json');
+      writeFileSync(
+        eventPath,
+        JSON.stringify(
+          isPrivate === undefined ? {} : {repository: {private: isPrivate}}
+        )
+      );
+      process.env.GITHUB_EVENT_PATH = eventPath;
+      return eventPath;
+    }
+
+    it('skips the subscription API call for public repositories', async () => {
+      setActionInputs('5.4', 'xdebug', 'cache-v1');
+      writeEvent(false);
+
+      await cache.run();
+
+      expect(info).toHaveBeenCalledWith(
+        '\u001b[32m\u2713 Free for public repositories\u001b[0m'
+      );
+      expect(axiosPost).not.toHaveBeenCalled();
+      expect(exec).toHaveBeenCalled();
+    });
+
+    it('checks the subscription for private repositories', async () => {
+      setActionInputs('5.4', 'xdebug', 'cache-v1');
+      writeEvent(true);
+      process.env.GITHUB_REPOSITORY = 'octo/private-repo';
+      process.env.GITHUB_ACTION_REPOSITORY = 'step-security/cache-extensions';
+
+      await cache.run();
+
+      expect(axiosPost).toHaveBeenCalledTimes(1);
+      expect(axiosPost).toHaveBeenCalledWith(
+        'https://agent.api.stepsecurity.io/v1/github/octo/private-repo/actions/maintained-actions-subscription',
+        {action: 'step-security/cache-extensions'},
+        {timeout: 3000}
+      );
+      expect(info).not.toHaveBeenCalledWith(
+        '\u001b[32m\u2713 Free for public repositories\u001b[0m'
+      );
+      expect(coreError).not.toHaveBeenCalled();
+      expect(exec).toHaveBeenCalled();
+    });
+
+    it('checks the subscription when the event payload has no visibility', async () => {
+      setActionInputs('5.4', 'xdebug', 'cache-v1');
+      writeEvent(undefined);
+      process.env.GITHUB_REPOSITORY = 'octo/repo';
+
+      await cache.run();
+
+      expect(axiosPost).toHaveBeenCalledTimes(1);
+      expect(axiosPost).toHaveBeenCalledWith(
+        expect.stringContaining('/octo/repo/'),
+        {action: ''},
+        {timeout: 3000}
+      );
+    });
+
+    it('checks the subscription when there is no event file', async () => {
+      setActionInputs('5.4', 'xdebug', 'cache-v1');
+      process.env.GITHUB_EVENT_PATH = join(dirs.root, 'missing-event.json');
+      process.env.GITHUB_REPOSITORY = 'octo/repo';
+
+      await cache.run();
+
+      expect(axiosPost).toHaveBeenCalledTimes(1);
+    });
+
+    it('sends the server URL for GitHub Enterprise Server', async () => {
+      setActionInputs('5.4', 'xdebug', 'cache-v1');
+      writeEvent(true);
+      process.env.GITHUB_REPOSITORY = 'octo/repo';
+      process.env.GITHUB_SERVER_URL = 'https://ghes.example.com';
+
+      await cache.run();
+
+      expect(axiosPost).toHaveBeenCalledWith(
+        expect.any(String),
+        {action: '', ghes_server: 'https://ghes.example.com'},
+        {timeout: 3000}
+      );
+    });
+
+    it('stops the action when a private repository has no subscription', async () => {
+      setActionInputs('5.4', 'xdebug', 'cache-v1');
+      writeEvent(true);
+      process.env.GITHUB_REPOSITORY = 'octo/private-repo';
+      axiosPost.mockRejectedValue({
+        isAxiosError: true,
+        response: {status: 403}
+      });
+      const exit = jest.spyOn(process, 'exit').mockImplementation((() => {
+        throw new Error('process.exit called');
+      }) as never);
+
+      await expect(cache.run()).rejects.toThrow('process.exit called');
+
+      expect(exit).toHaveBeenCalledWith(1);
+      expect(coreError).toHaveBeenCalledTimes(2);
+      expect(coreError).toHaveBeenCalledWith(
+        expect.stringContaining('requires a StepSecurity subscription')
+      );
+      expect(coreError).toHaveBeenCalledWith(
+        expect.stringContaining('Learn how to enable a subscription')
+      );
+      expect(exec).not.toHaveBeenCalled();
+    });
+
+    it('continues when the subscription API is unreachable', async () => {
+      setActionInputs('5.4', 'xdebug', 'cache-v1');
+      writeEvent(true);
+      process.env.GITHUB_REPOSITORY = 'octo/private-repo';
+      axiosPost.mockRejectedValue({isAxiosError: true, code: 'ECONNABORTED'});
+      const exit = jest.spyOn(process, 'exit');
+
+      await cache.run();
+
+      expect(info).toHaveBeenCalledWith(
+        'Timeout or API not reachable. Continuing to next step.'
+      );
+      expect(exit).not.toHaveBeenCalled();
+      expect(coreError).not.toHaveBeenCalled();
+      expect(exec).toHaveBeenCalled();
+    });
+
+    it('continues when the subscription check fails with a non-HTTP error', async () => {
+      setActionInputs('5.4', 'xdebug', 'cache-v1');
+      writeEvent(true);
+      process.env.GITHUB_REPOSITORY = 'octo/private-repo';
+      axiosPost.mockRejectedValue(new Error('network down'));
+
+      await cache.run();
+
+      expect(info).toHaveBeenCalledWith(
+        'Timeout or API not reachable. Continuing to next step.'
+      );
+      expect(coreError).not.toHaveBeenCalled();
+      expect(exec).toHaveBeenCalled();
+    });
   });
 });
