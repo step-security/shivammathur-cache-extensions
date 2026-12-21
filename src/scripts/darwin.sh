@@ -234,15 +234,10 @@ setup_dependencies() {
   IFS=' ' read -r -a extensions_array <<<"$(echo "$extensions" | sed -Ee "s/^|,\s*/ /g")"
   IFS=' ' read -r -a extensions_array <<<"$(filter_extensions "${extensions_array[@]}")"
   if [[ -n "${extensions_array[*]// /}" ]]; then
-<<<<<<< 69a4a3792d793c70678e8eb48f55bf5196d8c0bd
-    add_brew_tap "$php_tap" "$php_tap_commit"
-    add_brew_tap "$ext_tap" "$ext_tap_commit"        
-=======
     local -a php_libraries
     IFS=' ' read -r -a php_libraries < "${script_dir:?}/../lists/darwin-php-libs" || return 1
-    add_brew_tap "$php_tap"
-    add_brew_tap "$ext_tap"        
->>>>>>> 47156dcec5fff35e6cd06dfeaffa5f79026a9932
+    add_brew_tap "$php_tap" "$php_tap_commit"
+    add_brew_tap "$ext_tap" "$ext_tap_commit"
     for extension in "${extensions_array[@]}"; do
       IFS=' ' read -r -a dependency_array <<<"$(get_dependencies "$extension")"
       libraries_array=()
