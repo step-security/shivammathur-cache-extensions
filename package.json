@@ -1,11 +1,12 @@
 {
-  "name": "shivammathur-cache-extensions",
-  "version": "1.15.12",
-  "private": false,
+  "name": "@step-security/shivammathur-cache-extensions",
+  "version": "1.15.14",
+  "private": true,
   "description": "Cache PHP extensions in GitHub Actions",
   "type": "module",
   "engines": {
-    "node": ">=24"
+    "node": ">=24",
+    "npm": ">=11"
   },
   "main": "lib/cache.js",
   "types": "lib/cache.d.ts",
@@ -36,12 +37,13 @@
     "cache"
   ],
   "author": "step-security",
+  "publisher": "step-security",
   "license": "MIT",
   "dependencies": {
     "@actions/cache": "^6.3.0",
     "@actions/core": "^3.0.1",
     "@actions/exec": "^3.0.0",
-    "axios": "^1.21.0",
+    "axios": "^1.22.0",
     "setup-php": "^2.40.0"
   },
   "devDependencies": {
@@ -68,5 +70,6 @@
   },
   "bugs": {
     "url": "https://github.com/step-security/shivammathur-cache-extensions/issues"
-  }
+  },
+  "homepage": "https://github.com/step-security/shivammathur-cache-extensions#readme"
 }

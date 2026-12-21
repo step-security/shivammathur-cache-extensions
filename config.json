@@ -5,8 +5,8 @@
   "action_type": "node",
   "upstream": {
     "repository": "shivammathur/cache-extensions",
-    "synced_tag": "1.15.12",
-    "synced_commit": "0769e8b0c165c62888174c0fe66557ca1616ae45",
+    "synced_tag": "1.15.14",
+    "synced_commit": "30ef46a0d5ab15b755ddba67f8240920d7f0e4ca",
     "archived": false
   },
   "build": {
